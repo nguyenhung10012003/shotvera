@@ -82,7 +82,11 @@ export function HomeApp() {
 
   const refresh = useCallback(async () => {
     const list = await listHistory();
-    setItems(await Promise.all(list.slice(0, RECENT_LIMIT).map(async (i) => ({ ...i, url: await historyImageUrl(i.path) }))));
+    setItems(
+      await Promise.all(
+        list.slice(0, RECENT_LIMIT).map(async (i) => ({ ...i, url: await historyImageUrl(i.thumb ?? i.path) })),
+      ),
+    );
   }, []);
 
   useEffect(() => {

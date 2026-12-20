@@ -108,6 +108,11 @@ export async function onCaptureStart(cb: () => void): Promise<UnlistenFn> {
   return listen("capture://start", () => cb());
 }
 
+export async function onCaptureEnd(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauri) return () => {};
+  return listen("capture://end", () => cb());
+}
+
 export async function onWindowsListed(cb: (windows: CapturedWindow[]) => void): Promise<UnlistenFn> {
   if (!isTauri) {
     const id = window.setTimeout(() => cb([...mockWindowsByMonitor.values()].flat()), 50);
@@ -255,11 +260,20 @@ export interface PinMeta {
   cssHeight: number;
 }
 
-export async function loadPin(id: string): Promise<{ meta: PinMeta; bitmap: ImageBitmap; image: ImageData }> {
+export async function loadPin(id: string): Promise<{ meta: PinMeta; bitmap: ImageBitmap }> {
   const meta = await invoke<PinMeta>("pin_meta", { id });
   const buffer = await invoke<ArrayBuffer>("pin_frame", { id });
   const image = new ImageData(new Uint8ClampedArray(buffer), meta.width, meta.height);
-  return { meta, image, bitmap: await createImageBitmap(image) };
+  return { meta, bitmap: await createImageBitmap(image) };
+}
+
+export async function copyPin(id: string): Promise<void> {
+  if (isTauri) await invoke("copy_pin", { id });
+}
+
+export async function savePinAs(id: string): Promise<string | null> {
+  if (!isTauri) return null;
+  return invoke<string | null>("save_pin_as", { id });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -291,8 +305,10 @@ export async function resolvedSaveDir(): Promise<string> {
 }
 
 export interface HistoryItem {
-  /** The thumbnail image in the history folder. */
+  /** The full-resolution image in the history folder (used for copy/pin/delete). */
   path: string;
+  /** Small preview thumbnail for the popover grid when available. */
+  thumb?: string;
   createdMs: number;
   /** Set for screen recordings: the video file the thumbnail stands for. */
   video?: string;

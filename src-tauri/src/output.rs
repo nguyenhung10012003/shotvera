@@ -20,6 +20,7 @@ use crate::{capture, settings, AppState};
 
 pub const PIN_PREFIX: &str = "pin-";
 const HISTORY_LIMIT: usize = 60;
+const THUMB_MAX_EDGE: u32 = 480;
 static PIN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct PinImage {
@@ -41,6 +42,8 @@ pub struct PinMeta {
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItem {
     path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumb: Option<String>,
     created_ms: u64,
     /// For screen recordings: the video file this thumbnail stands for.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +171,38 @@ fn history_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn thumb_path(item_path: &Path) -> Option<PathBuf> {
+    let parent = item_path.parent()?;
+    let stem = item_path.file_stem()?;
+    let mut name = stem.to_os_string();
+    name.push(".jpg");
+    Some(parent.join("thumbs").join(name))
+}
+
+/// Writes a small JPEG preview thumbnail next to a full-resolution history screenshot so the tray
+/// popover does not have to decode multiple 2K/4K PNGs into WebView2 memory.
+fn write_thumbnail(item_path: &Path, image: &RgbaImage) -> Option<PathBuf> {
+    let out = thumb_path(item_path)?;
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let (w, h) = image.dimensions();
+    let resized = if w > THUMB_MAX_EDGE || h > THUMB_MAX_EDGE {
+        let scale = THUMB_MAX_EDGE as f64 / w.max(h) as f64;
+        let tw = ((w as f64 * scale).round() as u32).max(1);
+        let th = ((h as f64 * scale).round() as u32).max(1);
+        image::imageops::thumbnail(image, tw, th)
+    } else {
+        image.clone()
+    };
+    let rgb = image::DynamicImage::ImageRgba8(resized).to_rgb8();
+    let file = BufWriter::new(File::create(&out).ok()?);
+    JpegEncoder::new_with_quality(file, 82)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(out)
+}
+
 /// Stores a copy in the history folder on a background thread and trims old entries.
 fn remember(app: &AppHandle, image: RgbaImage) {
     let Ok(dir) = history_dir(app) else { return };
@@ -177,6 +212,7 @@ fn remember(app: &AppHandle, image: RgbaImage) {
             log::warn!("history save failed: {err}");
             return;
         }
+        let _ = write_thumbnail(&path, &image);
         trim_history(&dir);
     });
 }
@@ -187,6 +223,9 @@ fn trim_history(dir: &Path) {
         for old in items.drain(HISTORY_LIMIT..) {
             let path = PathBuf::from(old.path);
             let _ = fs::remove_file(path.with_extension("json"));
+            if let Some(thumb) = thumb_path(&path) {
+                let _ = fs::remove_file(thumb);
+            }
             let _ = fs::remove_file(path);
         }
     }
@@ -225,7 +264,11 @@ fn list_dir(dir: &Path) -> Vec<HistoryItem> {
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
         .map(|e| {
-            let info = recording_info(&e.path());
+            let path = e.path();
+            let info = recording_info(&path);
+            let thumb = thumb_path(&path)
+                .filter(|t| t.exists())
+                .map(|t| t.to_string_lossy().into_owned());
             HistoryItem {
                 created_ms: e
                     .metadata()
@@ -233,7 +276,8 @@ fn list_dir(dir: &Path) -> Vec<HistoryItem> {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_millis() as u64),
-                path: e.path().to_string_lossy().into_owned(),
+                path: path.to_string_lossy().into_owned(),
+                thumb,
                 duration_ms: info.as_ref().map(|i| i.duration_ms),
                 video: info.map(|i| i.video),
             }
@@ -281,19 +325,14 @@ pub async fn quick_save(app: AppHandle, request: Request<'_>) -> Result<String, 
     Ok(path.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
-pub async fn save_as(app: AppHandle, request: Request<'_>) -> Result<Option<String>, String> {
-    let image = read_image(&request)?;
-    // The overlay sits above everything, so get it out of the way before the native dialog opens.
-    capture::hide_overlays_async(&app)?;
-
-    let dir = settings::save_dir(&app);
+fn save_with_dialog(app: &AppHandle, image: &RgbaImage) -> Result<Option<String>, String> {
+    let dir = settings::save_dir(app);
     let picked = app
         .dialog()
         .file()
-        .set_title(crate::i18n::tr(&app, crate::i18n::Text::SaveDialogTitle))
+        .set_title(crate::i18n::tr(app, crate::i18n::Text::SaveDialogTitle))
         .set_directory(&dir)
-        .set_file_name(timestamp_name(&settings::save_format(&app)))
+        .set_file_name(timestamp_name(&settings::save_format(app)))
         .add_filter("PNG", &["png"])
         .add_filter("JPEG", &["jpg", "jpeg"])
         .blocking_save_file();
@@ -304,9 +343,20 @@ pub async fn save_as(app: AppHandle, request: Request<'_>) -> Result<Option<Stri
     if path.extension().is_none() {
         path.set_extension("png");
     }
-    encode(&path, &image)?;
-    remember(&app, image);
+    encode(&path, image)?;
     Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn save_as(app: AppHandle, request: Request<'_>) -> Result<Option<String>, String> {
+    let image = read_image(&request)?;
+    // The overlay sits above everything, so get it out of the way before the native dialog opens.
+    capture::hide_overlays_async(&app)?;
+    let saved = save_with_dialog(&app, &image)?;
+    if saved.is_some() {
+        remember(&app, image);
+    }
+    Ok(saved)
 }
 
 /// Opens an always-on-top window showing `image` at `css_width`×`css_height` CSS pixels.
@@ -436,8 +486,40 @@ pub async fn pin_frame(state: State<'_, AppState>, id: String) -> Result<Respons
 }
 
 #[tauri::command]
+pub async fn copy_pin(app: AppHandle, id: String) -> Result<(), String> {
+    let image = {
+        let state = app.state::<AppState>();
+        let pins = state.pins.lock().map_err(|e| e.to_string())?;
+        pins.get(&id).ok_or("unknown pin")?.image.clone()
+    };
+    copy_to_clipboard(&app, &image)
+}
+
+#[tauri::command]
+pub async fn save_pin_as(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    let image = {
+        let state = app.state::<AppState>();
+        let pins = state.pins.lock().map_err(|e| e.to_string())?;
+        pins.get(&id).ok_or("unknown pin")?.image.clone()
+    };
+    save_with_dialog(&app, &image)
+}
+
+#[tauri::command]
 pub fn list_history(app: AppHandle) -> Result<Vec<HistoryItem>, String> {
-    Ok(list_dir(&history_dir(&app)?))
+    let mut items = list_dir(&history_dir(&app)?);
+    // Backfill small thumbnails for recent existing screenshots so older history also stays light.
+    for item in items.iter_mut().take(12) {
+        if item.thumb.is_none() && item.video.is_none() {
+            let path = Path::new(&item.path);
+            if let Ok(img) = image::open(path) {
+                if let Some(thumb) = write_thumbnail(path, &img.to_rgba8()) {
+                    item.thumb = Some(thumb.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Ok(items)
 }
 
 #[tauri::command]
@@ -445,6 +527,9 @@ pub fn delete_history(app: AppHandle, path: String) -> Result<(), String> {
     // For a recording this removes the entry only; the video stays in the save folder.
     let file = history_file(&app, &path)?;
     let _ = fs::remove_file(file.with_extension("json"));
+    if let Some(thumb) = thumb_path(&file) {
+        let _ = fs::remove_file(thumb);
+    }
     fs::remove_file(file).map_err(|e| e.to_string())
 }
 

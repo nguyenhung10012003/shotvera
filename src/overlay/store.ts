@@ -37,8 +37,6 @@ export interface FrameInfo {
   cssHeight: number;
   /** Physical pixels per CSS pixel. */
   scale: number;
-  /** CSS-sized pixelated copy of the screen, used as the source for mosaic shapes. */
-  pixelCanvas: HTMLCanvasElement;
 }
 
 export interface WindowRect extends Rect {
@@ -182,7 +180,23 @@ export const useOverlay = create<OverlayState>((set, get) => ({
 
   clearFrame: () => {
     get().frame?.bitmap.close();
-    set({ frame: null, phase: "loading", annotations: [], past: [], future: [], selection: null, aiOpen: false });
+    set({
+      frame: null,
+      space: null,
+      phase: "loading",
+      windows: [],
+      hover: null,
+      cursor: null,
+      annotations: [],
+      past: [],
+      future: [],
+      selection: null,
+      selectedId: null,
+      editingTextId: null,
+      aiOpen: false,
+      toast: null,
+      toolbarRect: null,
+    });
   },
 
   setPhase: (phase) => set({ phase }),

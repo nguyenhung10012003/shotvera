@@ -8,6 +8,7 @@ import {
   loadFrame,
   loadLayout,
   loadSettings,
+  onCaptureEnd,
   onCaptureStart,
   onWindowsListed,
   overlayReady,
@@ -20,7 +21,7 @@ import {
 import { AiPanel } from "../ai/AiPanel";
 import { useAiSession } from "../ai/session";
 import { EditorStage } from "./EditorStage";
-import { buildPixelCanvas, exportComposite } from "./exportImage";
+import { clearOtherFrames, exportComposite } from "./exportImage";
 import { Magnifier, pixelHex } from "./Magnifier";
 import { RecordBar } from "./RecordBar";
 import { SelectionLayer } from "./SelectionLayer";
@@ -67,6 +68,7 @@ export function OverlayApp({ monitor }: { monitor: number }) {
       const self = layout.find((m) => m.index === monitor);
       if (!self) throw new Error(`monitor ${monitor} is not in the capture layout`);
       loadedSession.current = f.sessionId;
+      clearOtherFrames();
       // Derived from the monitor, not window.innerWidth: the webview may not have received its
       // new size yet when the capture event arrives.
       const cssWidth = self.width * self.cssPerNative;
@@ -83,7 +85,6 @@ export function OverlayApp({ monitor }: { monitor: number }) {
           cssWidth,
           cssHeight,
           scale: f.width / cssWidth,
-          pixelCanvas: buildPixelCanvas(f.bitmap, cssWidth, cssHeight),
         },
         { self, layout, cssPerNative: self.cssPerNative },
       );
@@ -100,6 +101,20 @@ export function OverlayApp({ monitor }: { monitor: number }) {
     let alive = true;
     const keep = (p: Promise<() => void>) => p.then((u) => (alive ? unlisten.push(u) : u()));
     keep(onCaptureStart(() => void begin()));
+    keep(
+      onCaptureEnd(() => {
+        // Release GPU/CPU backing stores immediately while the overlay sits hidden.
+        loadedSession.current = null;
+        modeApplied.current = null;
+        if (bg.current) {
+          bg.current.width = 0;
+          bg.current.height = 0;
+        }
+        clearOtherFrames();
+        useAiSession.getState().reset();
+        useOverlay.getState().clearFrame();
+      }),
+    );
     keep(
       onWindowsListed((wins) => {
         const st = useOverlay.getState();

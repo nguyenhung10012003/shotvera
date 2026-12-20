@@ -9,7 +9,7 @@ mod updater;
 mod windows;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use capture::CaptureMode;
@@ -29,6 +29,10 @@ pub struct AppState {
     pub capture: Mutex<Option<Arc<capture::CaptureSession>>>,
     /// True while the capture overlays are open (prevents double captures).
     pub capturing: AtomicBool,
+    /// Generation counter for cancelling idle teardown of overlay windows.
+    pub overlay_idle_gen: AtomicU64,
+    /// Generation counter for cancelling idle teardown of the home popover.
+    pub home_idle_gen: AtomicU64,
     /// True while the global pointer is being streamed to the overlays (during a drag).
     pub tracking_pointer: AtomicBool,
     /// Images shown in pin windows, by pin id.
@@ -392,9 +396,8 @@ pub fn run() {
 
             updater::start_background(&handle);
 
-            // Create the overlay webviews up front so the first capture opens instantly.
-            capture::warm_up(&handle);
-
+            // Overlay and popover webviews are created on demand and torn down after idle
+            // periods so the app uses minimal memory while sitting in the tray.
             if let Some(mode) = capture_flag(&std::env::args().collect::<Vec<_>>()) {
                 start_mode(&handle, mode);
             }
@@ -402,7 +405,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::Focused(false) if window.label() == windows::HOME => {
-                let _ = window.hide();
+                windows::hide_home(window.app_handle());
             }
             WindowEvent::CloseRequested { api, .. }
                 if window.label().starts_with(capture::OVERLAY_PREFIX) =>
@@ -429,6 +432,8 @@ pub fn run() {
             output::pin_image,
             output::pin_meta,
             output::pin_frame,
+            output::copy_pin,
+            output::save_pin_as,
             output::list_history,
             output::delete_history,
             output::copy_history_item,

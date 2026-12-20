@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type Konva from "konva";
 import type { KonvaEventObject } from "konva/lib/Node";
 import {
@@ -29,6 +29,7 @@ import {
 } from "../lib/annotations";
 import { clamp, containsPoint, distance, rectFromPoints, type Point, type Rect } from "../lib/geometry";
 import { followGlobalPointer } from "../lib/platform";
+import { buildPixelCanvas } from "./exportImage";
 import { desktopBoundsLocal } from "./space";
 import { useOverlay, type WindowRect } from "./store";
 
@@ -327,6 +328,31 @@ export function EditorStage({ onDoubleClickInside }: Props) {
   const interactive = phase === "editing" && !PAINT_TOOLS.has(tool) && tool !== "text";
   const clip = selection ?? { x: 0, y: 0, w: 0, h: 0 };
 
+  // Build the pixelated screen canvas lazily so ordinary captures do not allocate an extra full-screen canvas.
+  const needsPixel = annotations.some((a) => a.kind === "pixelate" || a.kind === "mosaic");
+  const pixelCanvasRef = useRef<{ sessionId: number; canvas: HTMLCanvasElement } | null>(null);
+  const pixelSource = useMemo(() => {
+    if (!needsPixel) return null;
+    if (pixelCanvasRef.current?.sessionId === frame.sessionId) return pixelCanvasRef.current.canvas;
+    if (pixelCanvasRef.current) {
+      pixelCanvasRef.current.canvas.width = 0;
+      pixelCanvasRef.current.canvas.height = 0;
+    }
+    const canvas = buildPixelCanvas(frame.bitmap, frame.cssWidth, frame.cssHeight);
+    pixelCanvasRef.current = { sessionId: frame.sessionId, canvas };
+    return canvas;
+  }, [needsPixel, frame]);
+
+  useEffect(() => {
+    return () => {
+      if (pixelCanvasRef.current) {
+        pixelCanvasRef.current.canvas.width = 0;
+        pixelCanvasRef.current.canvas.height = 0;
+        pixelCanvasRef.current = null;
+      }
+    };
+  }, [frame.sessionId]);
+
   return (
     <Stage
       ref={stage}
@@ -343,7 +369,7 @@ export function EditorStage({ onDoubleClickInside }: Props) {
           <AnnotationView
             key={a.id}
             a={a}
-            pixelSource={frame.pixelCanvas}
+            pixelSource={pixelSource}
             interactive={interactive}
             hidden={a.id === editingTextId}
           />
@@ -440,7 +466,7 @@ export function AnnotationView({
   hidden,
 }: {
   a: Annotation;
-  pixelSource: HTMLCanvasElement;
+  pixelSource: HTMLCanvasElement | null;
   interactive: boolean;
   hidden: boolean;
 }) {
@@ -530,6 +556,7 @@ export function AnnotationView({
           height={a.h}
           fill="#000"
           sceneFunc={(kctx, shape) => {
+            if (!pixelSource) return;
             const ctx = nativeContext(kctx);
             ctx.save();
             ctx.beginPath();
@@ -560,6 +587,7 @@ export function AnnotationView({
           lineCap="round"
           lineJoin="round"
           sceneFunc={(kctx, shape) => {
+            if (!pixelSource) return;
             const ctx = nativeContext(kctx);
             const pattern = stagePattern(ctx, shape, pixelSource);
             if (!pattern) return;

@@ -2,32 +2,51 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { Copy, Download, X } from "lucide-react";
 import { useT } from "../i18n";
-import { copyImage, loadPin, saveAs, type PinMeta } from "../lib/platform";
+import { copyPin, loadPin, savePinAs, type PinMeta } from "../lib/platform";
 
 /** Always-on-top window showing a pinned screenshot. Drag to move, scroll to zoom, double-click to close. */
 export function PinApp({ id }: { id: string }) {
-  const [pin, setPin] = useState<{ meta: PinMeta; bitmap: ImageBitmap; image: ImageData } | null>(null);
+  const [meta, setMeta] = useState<PinMeta | null>(null);
   const [zoom, setZoom] = useState(1);
   const [flash, setFlash] = useState<string | null>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const pendingBitmap = useRef<ImageBitmap | null>(null);
   const t = useT();
 
   useEffect(() => {
-    void loadPin(id).then(setPin);
+    let alive = true;
+    void loadPin(id).then((loaded) => {
+      if (!alive) {
+        loaded.bitmap.close();
+        return;
+      }
+      pendingBitmap.current?.close();
+      pendingBitmap.current = loaded.bitmap;
+      setMeta(loaded.meta);
+    });
+    return () => {
+      alive = false;
+      pendingBitmap.current?.close();
+      pendingBitmap.current = null;
+    };
   }, [id]);
 
   useLayoutEffect(() => {
     const c = canvas.current;
-    if (!c || !pin) return;
-    c.width = pin.meta.width;
-    c.height = pin.meta.height;
-    c.getContext("2d")!.drawImage(pin.bitmap, 0, 0);
-  }, [pin]);
+    const bmp = pendingBitmap.current;
+    if (!c || !meta || !bmp) return;
+    c.width = meta.width;
+    c.height = meta.height;
+    c.getContext("2d")!.drawImage(bmp, 0, 0);
+    // The pixels live on the canvas now; release the ImageBitmap immediately.
+    bmp.close();
+    pendingBitmap.current = null;
+  }, [meta]);
 
   useEffect(() => {
-    if (!pin) return;
-    void getCurrentWindow().setSize(new LogicalSize(Math.round(pin.meta.cssWidth * zoom), Math.round(pin.meta.cssHeight * zoom)));
-  }, [zoom, pin]);
+    if (!meta) return;
+    void getCurrentWindow().setSize(new LogicalSize(Math.round(meta.cssWidth * zoom), Math.round(meta.cssHeight * zoom)));
+  }, [zoom, meta]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -43,23 +62,23 @@ export function PinApp({ id }: { id: string }) {
     window.setTimeout(() => setFlash(null), 1200);
   };
   const doCopy = async () => {
-    if (!pin) return;
-    await copyImage(pin.image);
+    if (!meta) return;
+    await copyPin(id);
     notify(t("common.copied"));
   };
   const doSave = async () => {
-    if (!pin) return;
+    if (!meta) return;
     const win = getCurrentWindow();
     await win.setAlwaysOnTop(false);
     try {
-      const path = await saveAs(pin.image);
+      const path = await savePinAs(id);
       if (path) notify(t("common.saved"));
     } finally {
       await win.setAlwaysOnTop(true);
     }
   };
 
-  if (!pin) return null;
+  if (!meta) return null;
 
   return (
     <div

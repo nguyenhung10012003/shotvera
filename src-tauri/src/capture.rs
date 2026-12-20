@@ -2,7 +2,7 @@
 //! and lists on-screen windows so the overlay can snap the selection to them.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use image::RgbaImage;
@@ -13,6 +13,10 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, Webvi
 use crate::{output, platform, AppState};
 
 pub const OVERLAY_PREFIX: &str = "overlay-";
+
+/// How long hidden overlay webviews stay alive for fast back-to-back captures before being
+/// destroyed to release WebView2 / WebKit memory.
+const OVERLAY_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Apps whose windows are never useful snap targets.
 const IGNORED_APPS: &[&str] = &[
@@ -43,6 +47,8 @@ pub struct CaptureSession {
     pub id: u64,
     pub mode: CaptureMode,
     pub monitors: Vec<MonitorShot>,
+    /// Populated asynchronously by `emit_windows` so cold-started overlays can still receive it.
+    windows: Mutex<Option<Vec<WindowRect>>>,
 }
 
 /// What happens once the user has selected a region.
@@ -122,6 +128,8 @@ pub fn trigger(app: &AppHandle, mode: CaptureMode) {
     if state.capturing.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Cancel any scheduled idle teardown of existing overlays.
+    state.overlay_idle_gen.fetch_add(1, Ordering::SeqCst);
     let app = app.clone();
     std::thread::spawn(move || {
         if let Err(err) = capture_now(&app, mode) {
@@ -192,6 +200,7 @@ fn capture_now(app: &AppHandle, mode: CaptureMode) -> Result<(), String> {
         id: now_ms(),
         mode,
         monitors: shots,
+        windows: Mutex::new(None),
     });
     *app.state::<AppState>()
         .capture
@@ -212,7 +221,7 @@ fn capture_now(app: &AppHandle, mode: CaptureMode) -> Result<(), String> {
     let fallback_app = app.clone();
     let id = session.id;
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(3000));
         show_all(&fallback_app, id);
     });
 
@@ -220,18 +229,6 @@ fn capture_now(app: &AppHandle, mode: CaptureMode) -> Result<(), String> {
     let list_app = app.clone();
     std::thread::spawn(move || emit_windows(&list_app, &session));
     Ok(())
-}
-
-/// Pre-creates hidden overlay windows, one per monitor.
-pub fn warm_up(app: &AppHandle) {
-    let count = xcap::Monitor::all().map(|m| m.len()).unwrap_or(1).max(1);
-    for index in 0..count {
-        if app.get_webview_window(&overlay_label(index)).is_none() {
-            if let Err(err) = create_overlay(app, index) {
-                log::warn!("could not pre-create overlay {index}: {err}");
-            }
-        }
-    }
 }
 
 fn create_overlay(app: &AppHandle, index: usize) -> tauri::Result<WebviewWindow> {
@@ -356,6 +353,41 @@ pub fn dismiss_overlays(app: &AppHandle) {
         *capture = None;
     }
     let _ = app.emit("capture://end", ());
+    schedule_overlay_teardown(app);
+}
+
+/// Destroys hidden overlay webviews after an idle period so WebView2 can shut down completely.
+fn schedule_overlay_teardown(app: &AppHandle) {
+    let gen = app
+        .state::<AppState>()
+        .overlay_idle_gen
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(OVERLAY_IDLE_TIMEOUT);
+        let state = app.state::<AppState>();
+        if state.overlay_idle_gen.load(Ordering::SeqCst) != gen
+            || state.capturing.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let ui_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = ui_app.state::<AppState>();
+            if state.overlay_idle_gen.load(Ordering::SeqCst) != gen
+                || state.capturing.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            for (label, window) in ui_app.webview_windows() {
+                if label.starts_with(OVERLAY_PREFIX) && !window.is_visible().unwrap_or(false) {
+                    log::info!("destroying idle overlay {label}");
+                    let _ = window.destroy();
+                }
+            }
+        });
+    });
 }
 
 /// `dismiss_overlays` from any thread.
@@ -417,6 +449,9 @@ fn emit_windows(app: &AppHandle, session: &CaptureSession) {
         });
     }
     log::info!("listed {} windows for snapping", rects.len());
+    if let Ok(mut slot) = session.windows.lock() {
+        *slot = Some(rects.clone());
+    }
     let _ = app.emit("capture://windows", WindowsPayload { windows: rects });
 }
 
@@ -484,6 +519,12 @@ pub fn overlay_ready(app: AppHandle, state: State<'_, AppState>, monitor: usize)
     let session = state.capture.lock().ok().and_then(|s| s.clone());
     if let Some(session) = session {
         show_overlay(&app, &session, monitor);
+        // Replay window snap targets to newly created overlays that missed the initial event.
+        if let Some(rects) = session.windows.lock().ok().and_then(|w| w.clone()) {
+            if let Some(window) = app.get_webview_window(&overlay_label(monitor)) {
+                let _ = window.emit("capture://windows", WindowsPayload { windows: rects });
+            }
+        }
     }
 }
 

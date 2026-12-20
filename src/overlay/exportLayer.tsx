@@ -14,7 +14,7 @@ export async function renderAnnotations(
   width: number,
   height: number,
   pixelRatio: number,
-  pixelSource: HTMLCanvasElement,
+  pixelSource: HTMLCanvasElement | null,
 ): Promise<HTMLCanvasElement> {
   const host = document.createElement("div");
   host.style.cssText = "position:fixed;left:-100000px;top:0;pointer-events:none;opacity:0";

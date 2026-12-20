@@ -7,6 +7,12 @@ import { useOverlay } from "./store";
 /** Screens of other monitors, loaded on demand when a selection spans them. */
 const otherFrames = new Map<number, { session: number; bitmap: ImageBitmap }>();
 
+/** Releases cached bitmaps of other monitors when a capture session ends. */
+export function clearOtherFrames(): void {
+  for (const entry of otherFrames.values()) entry.bitmap.close();
+  otherFrames.clear();
+}
+
 async function monitorBitmap(index: number): Promise<ImageBitmap> {
   const st = useOverlay.getState();
   const frame = st.frame!;
@@ -63,11 +69,21 @@ export async function exportComposite(withAnnotations = true): Promise<ImageData
     const relative = annotations.map((a) =>
       mapAnnotation(annotationToGlobal(space, a), (x) => x - sel.x, (y) => y - sel.y, (l) => l),
     );
-    const pixelSource = buildPixelCanvas(canvas, sel.w, sel.h);
+    const needsPixel = relative.some((a) => a.kind === "pixelate" || a.kind === "mosaic");
+    const pixelSource = needsPixel ? buildPixelCanvas(canvas, sel.w, sel.h) : null;
     const layer = await renderAnnotations(relative, sel.w, sel.h, outScale, pixelSource);
     ctx.drawImage(layer, 0, 0, width, height);
+    layer.width = 0;
+    layer.height = 0;
+    if (pixelSource) {
+      pixelSource.width = 0;
+      pixelSource.height = 0;
+    }
   }
-  return ctx.getImageData(0, 0, width, height);
+  const result = ctx.getImageData(0, 0, width, height);
+  canvas.width = 0;
+  canvas.height = 0;
+  return result;
 }
 
 /** Downscales an ImageData so its long edge is at most `maxEdge`, returning a PNG base64 string. */
@@ -107,5 +123,7 @@ export function buildPixelCanvas(source: CanvasImageSource, cssWidth: number, cs
   const bctx = big.getContext("2d")!;
   bctx.imageSmoothingEnabled = false;
   bctx.drawImage(small, 0, 0, small.width * block, small.height * block);
+  small.width = 0;
+  small.height = 0;
   return big;
 }

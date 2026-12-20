@@ -1,12 +1,19 @@
 //! The tray popover ("home") and the settings window.
 
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use tauri::{AppHandle, Manager, Rect, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+use crate::AppState;
 
 pub const HOME: &str = "home";
 pub const SETTINGS: &str = "settings";
 
 const HOME_WIDTH: f64 = 340.0;
 const HOME_HEIGHT: f64 = 500.0;
+/// Destroy the hidden tray popover after an idle period so WebView2 does not stay resident.
+const HOME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn home_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(w) = app.get_webview_window(HOME) {
@@ -66,6 +73,9 @@ fn popover_origin(anchor: Option<&Rect>) -> Option<(f64, f64)> {
 
 /// Shows the popover under the menu-bar icon (macOS) or above the tray icon (Windows/Linux).
 pub fn show_home(app: &AppHandle, anchor: Option<Rect>) {
+    app.state::<AppState>()
+        .home_idle_gen
+        .fetch_add(1, Ordering::SeqCst);
     let Ok(window) = home_window(app) else { return };
     #[cfg(target_os = "macos")]
     let placed = popover_origin(anchor.as_ref())
@@ -102,7 +112,7 @@ pub fn show_home(app: &AppHandle, anchor: Option<Rect>) {
 pub fn toggle_home(app: &AppHandle, anchor: Option<Rect>) {
     match app.get_webview_window(HOME) {
         Some(w) if w.is_visible().unwrap_or(false) => {
-            let _ = w.hide();
+            hide_home(app);
         }
         _ => show_home(app, anchor),
     }
@@ -110,13 +120,47 @@ pub fn toggle_home(app: &AppHandle, anchor: Option<Rect>) {
 
 /// Hides the popover; returns whether it was visible.
 pub fn hide_home(app: &AppHandle) -> bool {
-    match app.get_webview_window(HOME) {
-        Some(w) if w.is_visible().unwrap_or(false) => {
-            let _ = w.hide();
-            true
-        }
-        _ => false,
+    let Some(w) = app.get_webview_window(HOME) else {
+        return false;
+    };
+    let was_visible = w.is_visible().unwrap_or(false);
+    if was_visible {
+        let _ = w.hide();
     }
+    schedule_home_teardown(app);
+    was_visible
+}
+
+fn schedule_home_teardown(app: &AppHandle) {
+    let gen = app
+        .state::<AppState>()
+        .home_idle_gen
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(HOME_IDLE_TIMEOUT);
+        if app.state::<AppState>().home_idle_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let ui_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if ui_app
+                .state::<AppState>()
+                .home_idle_gen
+                .load(Ordering::SeqCst)
+                != gen
+            {
+                return;
+            }
+            if let Some(window) = ui_app.get_webview_window(HOME) {
+                if !window.is_visible().unwrap_or(false) {
+                    log::info!("destroying idle home popover");
+                    let _ = window.destroy();
+                }
+            }
+        });
+    });
 }
 
 /// Re-applies the UI language to native window titles.
