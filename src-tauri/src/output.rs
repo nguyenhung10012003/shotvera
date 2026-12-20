@@ -16,7 +16,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::{capture, settings, AppState};
+use crate::{capture, platform, settings, AppState};
 
 pub const PIN_PREFIX: &str = "pin-";
 const HISTORY_LIMIT: usize = 60;
@@ -102,13 +102,16 @@ fn copy_to_clipboard(app: &AppHandle, image: &RgbaImage) -> Result<(), String> {
         *guard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
     }
     let clipboard = guard.as_mut().ok_or("clipboard unavailable")?;
-    clipboard
-        .set_image(arboard::ImageData {
+    // arboard hands an autoreleased NSImage to the pasteboard. Without a pool it is never freed
+    // here, because the callers are async commands on long-lived tokio threads.
+    platform::autoreleasepool(|| {
+        clipboard.set_image(arboard::ImageData {
             width: image.width() as usize,
             height: image.height() as usize,
             bytes: std::borrow::Cow::Borrowed(image.as_raw()),
         })
-        .map_err(|e| e.to_string())
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn encode(path: &Path, image: &RgbaImage) -> Result<(), String> {
@@ -431,25 +434,28 @@ pub async fn pin_image(app: AppHandle, request: Request<'_>) -> Result<(), Strin
 pub async fn pin_history_item(app: AppHandle, path: String) -> Result<(), String> {
     let file = history_file(&app, &path)?;
     let image = image::open(file).map_err(|e| e.to_string())?.to_rgba8();
-    let primary = xcap::Monitor::all()
-        .ok()
-        .and_then(|all| all.into_iter().find(|m| m.is_primary().unwrap_or(false)));
-    let (scale, max_w, max_h) = primary
-        .map(|m| {
-            let scale = m.scale_factor().unwrap_or(1.0) as f64;
-            let (w, h) = (
-                m.width().unwrap_or(1440) as f64,
-                m.height().unwrap_or(900) as f64,
-            );
-            // Monitor sizes are points on macOS and physical pixels elsewhere.
-            let css = if cfg!(target_os = "macos") {
-                1.0
-            } else {
-                1.0 / scale
-            };
-            (scale, w * css * 0.8, h * css * 0.8)
-        })
-        .unwrap_or((1.0, 1200.0, 800.0));
+    // xcap reads NSScreen, and this runs on a tokio worker thread (see platform::autoreleasepool).
+    let (scale, max_w, max_h) = platform::autoreleasepool(|| {
+        let primary = xcap::Monitor::all()
+            .ok()
+            .and_then(|all| all.into_iter().find(|m| m.is_primary().unwrap_or(false)));
+        primary
+            .map(|m| {
+                let scale = m.scale_factor().unwrap_or(1.0) as f64;
+                let (w, h) = (
+                    m.width().unwrap_or(1440) as f64,
+                    m.height().unwrap_or(900) as f64,
+                );
+                // Monitor sizes are points on macOS and physical pixels elsewhere.
+                let css = if cfg!(target_os = "macos") {
+                    1.0
+                } else {
+                    1.0 / scale
+                };
+                (scale, w * css * 0.8, h * css * 0.8)
+            })
+            .unwrap_or((1.0, 1200.0, 800.0))
+    });
     let mut css_w = image.width() as f64 / scale;
     let mut css_h = image.height() as f64 / scale;
     let fit = (max_w / css_w).min(max_h / css_h).min(1.0);

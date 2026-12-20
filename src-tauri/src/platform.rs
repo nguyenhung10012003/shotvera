@@ -60,6 +60,24 @@ pub fn global_pointer() -> Option<(f64, f64, bool)> {
     None
 }
 
+/// Runs `f` inside an Objective-C autorelease pool on macOS (a plain call elsewhere).
+///
+/// Tauri runs async commands on long-lived tokio worker threads that never drain an autorelease
+/// pool. Anything AppKit autoreleases there stays alive for the life of the process. For example,
+/// every clipboard image leaks its NSImage, its pixel buffer and the TIFF copy the pasteboard
+/// makes, about 46 MB per full-screen copy on a Retina display. Wrap AppKit/CoreGraphics work
+/// that runs off the main thread in this.
+pub fn autoreleasepool<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f()
+    }
+}
+
 /// Whether the app may capture other apps' windows (macOS Screen Recording permission).
 pub fn has_screen_permission() -> bool {
     #[cfg(target_os = "macos")]

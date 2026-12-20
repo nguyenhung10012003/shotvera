@@ -377,7 +377,8 @@ fn start(app: &AppHandle, request: RecordRequest) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn start_recording(app: AppHandle, request: RecordRequest) -> Result<(), String> {
-    let result = start(&app, request);
+    // Resolving the display goes through xcap/NSScreen on a tokio worker thread.
+    let result = platform::autoreleasepool(|| start(&app, request));
     if let Err(err) = &result {
         log::error!("recording did not start: {err}");
         capture::dismiss_overlays_async(&app)?;
