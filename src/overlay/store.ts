@@ -11,6 +11,12 @@ import type { Space } from "./space";
 
 export type Phase = "loading" | "selecting" | "editing";
 
+/** Frees a canvas's backing store now instead of whenever it is garbage collected. */
+export function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
 /** The part of the overlay state that is mirrored across all monitors' overlays. */
 export interface SharedDoc {
   phase: "selecting" | "editing";
@@ -27,8 +33,11 @@ export interface FrameInfo {
   sessionId: number;
   /** What to do once a region is selected (open AI chat, extract text, or nothing). */
   mode: CaptureMode;
-  bitmap: ImageBitmap;
-  data: Uint8ClampedArray;
+  /**
+   * The frozen screen at full resolution, shown as the overlay background. It is the only copy
+   * of the pixels in this webview: the magnifier, color picker, mosaic and export all read it.
+   */
+  canvas: HTMLCanvasElement;
   /** Image size in physical pixels. */
   width: number;
   height: number;
@@ -159,7 +168,8 @@ export const useOverlay = create<OverlayState>((set, get) => ({
     })),
 
   setFrame: (frame, space) => {
-    get().frame?.bitmap.close();
+    const previous = get().frame?.canvas;
+    if (previous && previous !== frame.canvas) releaseCanvas(previous);
     set({
       frame,
       space,
@@ -179,7 +189,8 @@ export const useOverlay = create<OverlayState>((set, get) => ({
   },
 
   clearFrame: () => {
-    get().frame?.bitmap.close();
+    const previous = get().frame?.canvas;
+    if (previous) releaseCanvas(previous);
     set({
       frame: null,
       space: null,

@@ -421,7 +421,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             capture::capture_layout,
             capture::capture_meta,
-            capture::capture_frame,
+            capture::capture_region,
             capture::overlay_ready,
             capture::close_overlays,
             capture::start_capture,

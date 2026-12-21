@@ -503,12 +503,80 @@ pub fn capture_meta(state: State<'_, AppState>, monitor: usize) -> Result<Captur
     })
 }
 
-/// Raw RGBA pixels of one monitor (no encoding, so the overlay can appear immediately).
+/// Raw RGBA pixels of a rectangle of one monitor's capture, clamped to the image (no encoding, so
+/// the overlay can appear immediately).
+///
+/// The overlay fetches its screen in row bands and the exporter fetches only the part of another
+/// monitor a selection covers, so neither the webview nor this process ever holds an extra copy
+/// of a whole screen for the transfer.
 #[tauri::command]
-pub async fn capture_frame(state: State<'_, AppState>, monitor: usize) -> Result<Response, String> {
+pub async fn capture_region(
+    state: State<'_, AppState>,
+    monitor: usize,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Response, String> {
     let session = state.capture.lock().map_err(|e| e.to_string())?.clone();
-    let m = session_monitor(&session, monitor)?;
-    Ok(Response::new(m.image.as_raw().clone()))
+    let image = &session_monitor(&session, monitor)?.image;
+    Ok(Response::new(crop_rgba(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        (x, y, width, height),
+    )))
+}
+
+/// Copies the `(x, y, width, height)` rectangle of a `full_width`×`full_height` RGBA buffer,
+/// clamped to the buffer.
+fn crop_rgba(raw: &[u8], full_width: u32, full_height: u32, rect: (u32, u32, u32, u32)) -> Vec<u8> {
+    let (x, y, width, height) = rect;
+    let x0 = x.min(full_width) as usize;
+    let y0 = y.min(full_height) as usize;
+    let x1 = x.saturating_add(width).min(full_width) as usize;
+    let y1 = y.saturating_add(height).min(full_height) as usize;
+    let stride = full_width as usize * 4;
+    let row = (x1 - x0) * 4;
+    let mut out = Vec::with_capacity(row * (y1 - y0));
+    for r in y0..y1 {
+        let start = r * stride + x0 * 4;
+        out.extend_from_slice(&raw[start..start + row]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crop_rgba;
+
+    /// A `w`×`h` image whose pixel at (x, y) is `[x, y, 0, 255]`.
+    fn gradient(w: u32, h: u32) -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 0, 255]))
+            .collect()
+    }
+
+    #[test]
+    fn crops_the_requested_rows_and_columns() {
+        let out = crop_rgba(&gradient(4, 3), 4, 3, (1, 1, 2, 2));
+        assert_eq!(out, [1, 1, 0, 255, 2, 1, 0, 255, 1, 2, 0, 255, 2, 2, 0, 255]);
+    }
+
+    #[test]
+    fn full_rect_is_the_whole_image() {
+        let img = gradient(5, 4);
+        assert_eq!(crop_rgba(&img, 5, 4, (0, 0, 5, 4)), img);
+    }
+
+    #[test]
+    fn clamps_to_the_image() {
+        let img = gradient(4, 3);
+        // The last band of a frame asks for more rows than are left.
+        assert_eq!(crop_rgba(&img, 4, 3, (0, 2, 4, 256)), img[2 * 16..]);
+        assert_eq!(crop_rgba(&img, 4, 3, (3, 0, u32::MAX, 1)), [3, 0, 0, 255]);
+        assert!(crop_rgba(&img, 4, 3, (9, 9, 2, 2)).is_empty());
+    }
 }
 
 #[tauri::command]

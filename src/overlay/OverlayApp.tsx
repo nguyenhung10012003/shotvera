@@ -21,12 +21,12 @@ import {
 import { AiPanel } from "../ai/AiPanel";
 import { useAiSession } from "../ai/session";
 import { EditorStage } from "./EditorStage";
-import { clearOtherFrames, exportComposite } from "./exportImage";
+import { exportComposite } from "./exportImage";
 import { Magnifier, pixelHex } from "./Magnifier";
 import { RecordBar } from "./RecordBar";
 import { SelectionLayer } from "./SelectionLayer";
 import { hostMonitor, rectToGlobal, rectToLocal } from "./space";
-import { useOverlay } from "./store";
+import { releaseCanvas, useOverlay } from "./store";
 import { startSync } from "./sync";
 import { TextEditor } from "./TextEditor";
 import { Toolbar, type OverlayAction } from "./Toolbar";
@@ -56,19 +56,24 @@ export function OverlayApp({ monitor }: { monitor: number }) {
   const isHost = useOverlay((s) =>
     s.space && s.selection ? hostMonitor(s.space.layout, rectToGlobal(s.space, s.selection)) === s.monitor : true,
   );
-  const bg = useRef<HTMLCanvasElement>(null);
+  const bgHost = useRef<HTMLDivElement>(null);
   const loadedSession = useRef<number | null>(null);
   const busy = useRef(false);
 
   const begin = useCallback(async () => {
     try {
       const f = await loadFrame(monitor);
-      if (loadedSession.current === f.sessionId) return;
+      if (loadedSession.current === f.sessionId) {
+        releaseCanvas(f.canvas);
+        return;
+      }
       const layout = await loadLayout();
       const self = layout.find((m) => m.index === monitor);
-      if (!self) throw new Error(`monitor ${monitor} is not in the capture layout`);
+      if (!self) {
+        releaseCanvas(f.canvas);
+        throw new Error(`monitor ${monitor} is not in the capture layout`);
+      }
       loadedSession.current = f.sessionId;
-      clearOtherFrames();
       // Derived from the monitor, not window.innerWidth: the webview may not have received its
       // new size yet when the capture event arrives.
       const cssWidth = self.width * self.cssPerNative;
@@ -78,8 +83,7 @@ export function OverlayApp({ monitor }: { monitor: number }) {
         {
           sessionId: f.sessionId,
           mode: f.mode,
-          bitmap: f.bitmap,
-          data: f.data,
+          canvas: f.canvas,
           width: f.width,
           height: f.height,
           cssWidth,
@@ -106,11 +110,6 @@ export function OverlayApp({ monitor }: { monitor: number }) {
         // Release GPU/CPU backing stores immediately while the overlay sits hidden.
         loadedSession.current = null;
         modeApplied.current = null;
-        if (bg.current) {
-          bg.current.width = 0;
-          bg.current.height = 0;
-        }
-        clearOtherFrames();
         useAiSession.getState().reset();
         useOverlay.getState().clearFrame();
       }),
@@ -138,13 +137,16 @@ export function OverlayApp({ monitor }: { monitor: number }) {
     };
   }, [begin, monitor]);
 
-  // Paint the frozen screenshot, then tell Rust this monitor's overlay can be shown.
+  // Show the frozen screenshot (already drawn into the frame's canvas), then tell Rust this
+  // monitor's overlay can be shown.
   useLayoutEffect(() => {
-    const c = bg.current;
-    if (!c || !frame) return;
-    c.width = frame.width;
-    c.height = frame.height;
-    c.getContext("2d")!.drawImage(frame.bitmap, 0, 0);
+    const host = bgHost.current;
+    if (!host || !frame) return;
+    const c = frame.canvas;
+    c.className = "bg-canvas";
+    c.style.width = `${frame.cssWidth}px`;
+    c.style.height = `${frame.cssHeight}px`;
+    host.replaceChildren(c);
     void overlayReady(monitor);
   }, [frame, monitor]);
 
@@ -250,7 +252,7 @@ export function OverlayApp({ monitor }: { monitor: number }) {
       if (st.phase === "selecting" && key === "c" && !mod && st.frame && st.cursor) {
         const px = Math.min(st.frame.width - 1, Math.floor(st.cursor.x * st.frame.scale));
         const py = Math.min(st.frame.height - 1, Math.floor(st.cursor.y * st.frame.scale));
-        const hex = pixelHex(st.frame.data, st.frame.width, px, py);
+        const hex = pixelHex(st.frame.canvas, px, py);
         void navigator.clipboard.writeText(hex).then(() => st.showToast(t("overlay.colorCopied", { hex })));
         return;
       }
@@ -319,7 +321,7 @@ export function OverlayApp({ monitor }: { monitor: number }) {
 
   return (
     <div className="overlay-root" onContextMenu={onContextMenu} onMouseLeave={onMouseLeave}>
-      <canvas ref={bg} className="bg-canvas" style={{ width: frame.cssWidth, height: frame.cssHeight }} />
+      <div ref={bgHost} />
       <EditorStage onDoubleClickInside={() => (recordMode ? undefined : void runAction("copy"))} />
       <SelectionLayer />
       {phase === "selecting" && <Magnifier />}

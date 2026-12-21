@@ -48,9 +48,15 @@ export interface LoadedFrame {
   mode: CaptureMode;
   width: number;
   height: number;
-  data: Uint8ClampedArray;
-  bitmap: ImageBitmap;
+  /** The monitor's pixels at full resolution: the only copy of the screen in this webview. */
+  canvas: HTMLCanvasElement;
 }
+
+/**
+ * Rows fetched per IPC call while loading a screen. Small transfers keep the webview from holding
+ * a second whole-screen buffer (plus the garbage it leaves behind) next to the canvas.
+ */
+const BAND_ROWS = 256;
 
 // Browser mock: two side-by-side "monitors", one per tab (#overlay?monitor=0 / 1), synced with a
 // BroadcastChannel standing in for Tauri events.
@@ -80,13 +86,23 @@ export async function loadLayout(): Promise<MonitorLayout[]> {
   return mockLayout();
 }
 
+/** Loads one monitor's screen into a new canvas, a band of rows at a time. */
 export async function loadFrame(monitor: number): Promise<LoadedFrame> {
   if (isTauri) {
     const meta = await invoke<CaptureMeta>("capture_meta", { monitor });
-    const buffer = await invoke<ArrayBuffer>("capture_frame", { monitor });
-    const data = new Uint8ClampedArray(buffer);
-    const bitmap = await createImageBitmap(new ImageData(data, meta.width, meta.height));
-    return { sessionId: meta.sessionId, mode: meta.mode, width: meta.width, height: meta.height, data, bitmap };
+    const canvas = document.createElement("canvas");
+    canvas.width = meta.width;
+    canvas.height = meta.height;
+    const ctx = canvas.getContext("2d")!;
+    const band = (y: number) => loadRegion(monitor, 0, y, meta.width, Math.min(BAND_ROWS, meta.height - y));
+    // One request in flight while the previous band is drawn.
+    let next = band(0);
+    for (let y = 0; y < meta.height; y += BAND_ROWS) {
+      const rows = await next;
+      if (y + BAND_ROWS < meta.height) next = band(y + BAND_ROWS);
+      ctx.putImageData(rows, 0, y);
+    }
+    return { sessionId: meta.sessionId, mode: meta.mode, width: meta.width, height: meta.height, canvas };
   }
   const scale = window.devicePixelRatio || 1;
   const width = Math.round(window.innerWidth * scale);
@@ -97,10 +113,27 @@ export async function loadFrame(monitor: number): Promise<LoadedFrame> {
     monitor,
     windows.map((w) => ({ ...w, x: originX + w.x / scale, y: w.y / scale, w: w.w / scale, h: w.h / scale })),
   );
-  const data = canvas.getContext("2d")!.getImageData(0, 0, width, height).data;
-  const bitmap = await createImageBitmap(canvas);
   const mode = (new URLSearchParams(window.location.hash.split("?")[1] ?? "").get("mode") ?? "image") as CaptureMode;
-  return { sessionId: 1, mode, width, height, data, bitmap };
+  return { sessionId: 1, mode, width, height, canvas };
+}
+
+/**
+ * A rectangle of one monitor's capture in image pixels, clamped to the image. Used to load the
+ * overlay's own screen and, for selections spanning monitors, just the covered part of the others.
+ */
+export async function loadRegion(monitor: number, x: number, y: number, width: number, height: number): Promise<ImageData> {
+  if (isTauri) {
+    const buffer = await invoke<ArrayBuffer>("capture_region", { monitor, x, y, width, height });
+    const rows = buffer.byteLength / (4 * width);
+    if (!Number.isInteger(rows) || rows < 1) throw new Error(`monitor ${monitor} has no pixels at ${x},${y} ${width}×${height}`);
+    return new ImageData(new Uint8ClampedArray(buffer), width, rows);
+  }
+  const scale = window.devicePixelRatio || 1;
+  const full = renderMockDesktop(Math.round(window.innerWidth * scale), Math.round(window.innerHeight * scale), scale, monitor);
+  const region = full.canvas.getContext("2d")!.getImageData(x, y, width, height);
+  full.canvas.width = 0;
+  full.canvas.height = 0;
+  return region;
 }
 
 export async function onCaptureStart(cb: () => void): Promise<UnlistenFn> {

@@ -1,28 +1,34 @@
 import { t } from "../i18n";
-import { loadFrame } from "../lib/platform";
+import { loadRegion } from "../lib/platform";
 import { renderAnnotations } from "./exportLayer";
 import { annotationToGlobal, intersect, mapAnnotation, monitorRect, rectToGlobal } from "./space";
-import { useOverlay } from "./store";
+import { releaseCanvas, useOverlay } from "./store";
 
-/** Screens of other monitors, loaded on demand when a selection spans them. */
-const otherFrames = new Map<number, { session: number; bitmap: ImageBitmap }>();
+type ImageRect = { x: number; y: number; w: number; h: number };
 
-/** Releases cached bitmaps of other monitors when a capture session ends. */
-export function clearOtherFrames(): void {
-  for (const entry of otherFrames.values()) entry.bitmap.close();
-  otherFrames.clear();
-}
-
-async function monitorBitmap(index: number): Promise<ImageBitmap> {
+/**
+ * Draws `src` (image pixels of monitor `index`, possibly fractional) into `dst` on `ctx`. This
+ * overlay's own monitor comes from its canvas; another monitor's pixels are fetched just for the
+ * covered rectangle and dropped right after.
+ */
+async function drawMonitorPart(ctx: CanvasRenderingContext2D, index: number, src: ImageRect, dst: ImageRect) {
   const st = useOverlay.getState();
   const frame = st.frame!;
-  if (index === st.monitor) return frame.bitmap;
-  const cached = otherFrames.get(index);
-  if (cached && cached.session === frame.sessionId) return cached.bitmap;
-  cached?.bitmap.close();
-  const loaded = await loadFrame(index);
-  otherFrames.set(index, { session: frame.sessionId, bitmap: loaded.bitmap });
-  return loaded.bitmap;
+  if (index === st.monitor) {
+    ctx.drawImage(frame.canvas, src.x, src.y, src.w, src.h, dst.x, dst.y, dst.w, dst.h);
+    return;
+  }
+  const x0 = Math.max(0, Math.floor(src.x));
+  const y0 = Math.max(0, Math.floor(src.y));
+  const x1 = Math.ceil(src.x + src.w);
+  const y1 = Math.ceil(src.y + src.h);
+  if (x1 <= x0 || y1 <= y0) return;
+  const part = await createImageBitmap(await loadRegion(index, x0, y0, x1 - x0, y1 - y0));
+  try {
+    ctx.drawImage(part, src.x - x0, src.y - y0, src.w, src.h, dst.x, dst.y, dst.w, dst.h);
+  } finally {
+    part.close();
+  }
 }
 
 /**
@@ -49,18 +55,17 @@ export async function exportComposite(withAnnotations = true): Promise<ImageData
   const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
   ctx.imageSmoothingQuality = "high";
   for (const { m, r } of parts) {
-    const bitmap = await monitorBitmap(m.index);
     const s = m.imageWidth / m.width;
-    ctx.drawImage(
-      bitmap,
-      (r.x - m.x) * s,
-      (r.y - m.y) * s,
-      r.w * s,
-      r.h * s,
-      Math.round((r.x - sel.x) * outScale),
-      Math.round((r.y - sel.y) * outScale),
-      Math.round(r.w * outScale),
-      Math.round(r.h * outScale),
+    await drawMonitorPart(
+      ctx,
+      m.index,
+      { x: (r.x - m.x) * s, y: (r.y - m.y) * s, w: r.w * s, h: r.h * s },
+      {
+        x: Math.round((r.x - sel.x) * outScale),
+        y: Math.round((r.y - sel.y) * outScale),
+        w: Math.round(r.w * outScale),
+        h: Math.round(r.h * outScale),
+      },
     );
   }
 
@@ -73,16 +78,11 @@ export async function exportComposite(withAnnotations = true): Promise<ImageData
     const pixelSource = needsPixel ? buildPixelCanvas(canvas, sel.w, sel.h) : null;
     const layer = await renderAnnotations(relative, sel.w, sel.h, outScale, pixelSource);
     ctx.drawImage(layer, 0, 0, width, height);
-    layer.width = 0;
-    layer.height = 0;
-    if (pixelSource) {
-      pixelSource.width = 0;
-      pixelSource.height = 0;
-    }
+    releaseCanvas(layer);
+    if (pixelSource) releaseCanvas(pixelSource);
   }
   const result = ctx.getImageData(0, 0, width, height);
-  canvas.width = 0;
-  canvas.height = 0;
+  releaseCanvas(canvas);
   return result;
 }
 
@@ -123,7 +123,6 @@ export function buildPixelCanvas(source: CanvasImageSource, cssWidth: number, cs
   const bctx = big.getContext("2d")!;
   bctx.imageSmoothingEnabled = false;
   bctx.drawImage(small, 0, 0, small.width * block, small.height * block);
-  small.width = 0;
-  small.height = 0;
+  releaseCanvas(small);
   return big;
 }

@@ -5,10 +5,11 @@ import { useOverlay } from "./store";
 const SIZE = 132; // CSS px
 const CELLS = 15; // physical pixels shown per side (odd, so there is a center pixel)
 
-export function pixelHex(data: Uint8ClampedArray, width: number, x: number, y: number): string {
-  const i = (y * width + x) * 4;
+/** Color of the image pixel (`x`, `y`) of the frozen screen, as `#RRGGBB`. */
+export function pixelHex(screen: HTMLCanvasElement, x: number, y: number): string {
+  const [r, g, b] = screen.getContext("2d")!.getImageData(x, y, 1, 1).data;
   const hex = (v: number) => v.toString(16).padStart(2, "0");
-  return `#${hex(data[i])}${hex(data[i + 1])}${hex(data[i + 2])}`.toUpperCase();
+  return `#${hex(r)}${hex(g)}${hex(b)}`.toUpperCase();
 }
 
 /** Zoomed loupe with crosshair, pixel coordinates and the color under the cursor. */
@@ -36,7 +37,7 @@ export function Magnifier() {
     ctx.fillRect(0, 0, SIZE, SIZE);
     const half = Math.floor(CELLS / 2);
     const cell = SIZE / CELLS;
-    ctx.drawImage(frame.bitmap, px - half, py - half, CELLS, CELLS, 0, 0, SIZE, SIZE);
+    ctx.drawImage(frame.canvas, px - half, py - half, CELLS, CELLS, 0, 0, SIZE, SIZE);
 
     ctx.strokeStyle = "rgba(255,255,255,0.08)";
     ctx.lineWidth = 1;
@@ -58,7 +59,7 @@ export function Magnifier() {
 
   if (!cursor) return null;
 
-  const color = pixelHex(frame.data, frame.width, px, py);
+  const color = pixelHex(frame.canvas, px, py);
   const boxH = SIZE + 46;
   let left = cursor.x + 20;
   let top = cursor.y + 24;

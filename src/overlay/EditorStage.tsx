@@ -31,7 +31,7 @@ import { clamp, containsPoint, distance, rectFromPoints, type Point, type Rect }
 import { followGlobalPointer } from "../lib/platform";
 import { buildPixelCanvas } from "./exportImage";
 import { desktopBoundsLocal } from "./space";
-import { useOverlay, type WindowRect } from "./store";
+import { releaseCanvas, useOverlay, type WindowRect } from "./store";
 
 type Gesture =
   | { kind: "select"; start: Point; moved: boolean }
@@ -334,11 +334,8 @@ export function EditorStage({ onDoubleClickInside }: Props) {
   const pixelSource = useMemo(() => {
     if (!needsPixel) return null;
     if (pixelCanvasRef.current?.sessionId === frame.sessionId) return pixelCanvasRef.current.canvas;
-    if (pixelCanvasRef.current) {
-      pixelCanvasRef.current.canvas.width = 0;
-      pixelCanvasRef.current.canvas.height = 0;
-    }
-    const canvas = buildPixelCanvas(frame.bitmap, frame.cssWidth, frame.cssHeight);
+    if (pixelCanvasRef.current) releaseCanvas(pixelCanvasRef.current.canvas);
+    const canvas = buildPixelCanvas(frame.canvas, frame.cssWidth, frame.cssHeight);
     pixelCanvasRef.current = { sessionId: frame.sessionId, canvas };
     return canvas;
   }, [needsPixel, frame]);
@@ -346,8 +343,7 @@ export function EditorStage({ onDoubleClickInside }: Props) {
   useEffect(() => {
     return () => {
       if (pixelCanvasRef.current) {
-        pixelCanvasRef.current.canvas.width = 0;
-        pixelCanvasRef.current.canvas.height = 0;
+        releaseCanvas(pixelCanvasRef.current.canvas);
         pixelCanvasRef.current = null;
       }
     };
@@ -364,18 +360,20 @@ export function EditorStage({ onDoubleClickInside }: Props) {
       onDblClick={onDblClick}
       onContextMenu={(e) => e.evt.preventDefault()}
     >
-      <Layer clipX={clip.x} clipY={clip.y} clipWidth={clip.w} clipHeight={clip.h}>
-        {annotations.map((a) => (
-          <AnnotationView
-            key={a.id}
-            a={a}
-            pixelSource={pixelSource}
-            interactive={interactive}
-            hidden={a.id === editingTextId}
-          />
-        ))}
-      </Layer>
-      <Layer name="ui-only">
+      {/* A single layer: each Konva layer is a full-screen canvas (plus a hit canvas), so the
+          annotations are clipped by a group and the transformer shares their layer. */}
+      <Layer>
+        <Group clipX={clip.x} clipY={clip.y} clipWidth={clip.w} clipHeight={clip.h}>
+          {annotations.map((a) => (
+            <AnnotationView
+              key={a.id}
+              a={a}
+              pixelSource={pixelSource}
+              interactive={interactive}
+              hidden={a.id === editingTextId}
+            />
+          ))}
+        </Group>
         <Transformer
           ref={transformer}
           name="ui-only"
