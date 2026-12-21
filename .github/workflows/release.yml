@@ -131,8 +131,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SELF_SIGNED_CERTIFICATE: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE }}
+          MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD }}
         run: |
-          # Without these secrets the app is ad-hoc signed (bundle.macOS.signingIdentity = "-").
+          # Without any of these secrets the app is ad-hoc signed (bundle.macOS.signingIdentity = "-").
           # Export only the variables that are set: an empty one would make the bundler try to sign with nothing.
           if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
             for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
@@ -145,6 +147,29 @@ jobs:
               done
               echo "Notarizing with Apple."
             fi
+          elif [ -n "$MACOS_SELF_SIGNED_CERTIFICATE" ]; then
+            # Gatekeeper does not trust a self-signed certificate, but macOS ties privacy permissions
+            # (Screen Recording) to the signing certificate. An ad-hoc signature changes with every build,
+            # so macOS would ask for the permission again after each update; this one stays the same.
+            # Import it into a keychain of its own and pass only its name, as a local build would.
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            keychain_password=$(openssl rand -hex 24)
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            echo "$MACOS_SELF_SIGNED_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            rm "$RUNNER_TEMP/certificate.p12"
+            # Let codesign use the key without a confirmation dialog.
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            identity=$(security find-identity -p codesigning "$keychain" | sed -n 's/^ *1) [0-9A-F]\{40\} "\(.*\)".*/\1/p' | head -n1)
+            if [ -z "$identity" ]; then
+              echo "::error::MACOS_SELF_SIGNED_CERTIFICATE holds no code signing identity."
+              exit 1
+            fi
+            echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+            echo "Signing with the self-signed certificate \"$identity\"."
           else
             echo "No signing certificate configured: ad-hoc signing."
           fi
