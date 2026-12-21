@@ -254,7 +254,14 @@ Pre-release versions must use numeric identifiers, such as `1.0.0-1`, because th
 - `APPLE_PASSWORD`: an app-specific password;
 - `APPLE_TEAM_ID`.
 
-Without them, builds are ad-hoc signed.
+Without a Developer ID, you can sign with a self-signed code signing certificate instead. Gatekeeper still treats the app as coming from an unidentified developer, but macOS keeps the Screen Recording permission across updates: it ties the permission to the certificate, whereas an ad-hoc signature changes with every build. Add these repository secrets:
+
+- `MACOS_SELF_SIGNED_CERTIFICATE`: a base64-encoded `.p12` with the certificate and its private key;
+- `MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD`.
+
+To sign a local build with the same certificate, import the `.p12` into your login keychain and run `APPLE_SIGNING_IDENTITY="<certificate name>" npm run build:mac`.
+
+Without any of these secrets, builds are ad-hoc signed.
 
 **In-app updates.** Releases are signed so that installed apps can update themselves. The public key is in `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`). The private key must be stored as two repository secrets:
 
